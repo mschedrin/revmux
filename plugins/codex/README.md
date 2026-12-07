@@ -20,8 +20,8 @@ conventions.
 - `opencode` — needed by `opencode-only` and custom OpenCode selections
 - `jq` — optional. `preflight.sh` and `task-state.sh` use it when present and fall back without it
 - `python3` — for `analyze-corpus.py` only, which self mode runs. Standard library alone, no packages
-- a supported terminal, for overlay mode only: agterm, tmux, Zellij, herdr, kitty, wezterm, cmux,
-  ghostty, iTerm2, or Emacs vterm
+- a supported terminal, for overlay mode only: agterm, tmux, Zellij, herdr, Herdr App (`hc`), kitty,
+  wezterm, cmux, ghostty, iTerm2, or Emacs vterm
 
 ## Install
 

@@ -163,7 +163,7 @@ write_fifo_rc_cmd() {
 
 # claim this round's sentinel path and arm the cleanup for every artifact the round creates. Every
 # sentinel backend opens with this, so the set of files a round makes and the set its trap removes are
-# stated once rather than eight times - which is how the iTerm2 trap came to name a .pid file nothing
+# stated once rather than nine times - which is how the iTerm2 trap came to name a .pid file nothing
 # on that path ever wrote. LAUNCH_SCRIPT is cleared here so the trap is safe under `set -u` for the
 # backends that never make one, and so it cannot outlive the round that did.
 new_sentinel() {
@@ -577,6 +577,98 @@ if [ "${HERDR_ENV:-}" = "1" ] && command -v herdr >/dev/null 2>&1; then
     print_report_and_exit "${rc:-$RC_LAUNCH_FAIL}"
 fi
 
+# the Herdr App space the calling hc terminal is shown in, or nothing when it is shown in none. The app
+# labels each terminal it shows with its space, so the label is the whole answer and nothing needs the
+# app itself: a container's core labels its own terminals the same way and has no herdr-app to ask.
+# Containers have no jq either, so the grep reads the core's compact JSON when jq is absent.
+hc_caller_space() {
+    local info space=""
+    info=$(hc get "$HC_TERMINAL_ID" --json 2>/dev/null) || return 0
+    if command -v jq >/dev/null 2>&1; then
+        space=$(printf '%s' "$info" | jq -r '.labels["herdr.space"] // empty' 2>/dev/null) || space=""
+    fi
+    if [ -z "$space" ]; then
+        space=$(printf '%s' "$info" | grep -o '"herdr\.space":"[^"]*"' | head -1 | cut -d'"' -f4) || space=""
+    fi
+    printf '%s' "$space"
+}
+
+# name the review's tab and bring it forward. hc only starts the terminal: the app shows it as a new tab
+# named by its number and leaves the user's view where it was, and a review is started to be watched.
+# Both steps belong to the window rather than the core, so they need herdr-app, which exists only where
+# the window runs, and jq to find the tab. The app adopts a new terminal a moment after hc starts it, so
+# the tab is polled for briefly. Every failure here is silent: the review runs either way, and a tab
+# that keeps its number is not worth a launcher failure.
+hc_show_tab() {
+    local addr="$1" tab="" tries=0
+    command -v herdr-app >/dev/null 2>&1 || return 0
+    command -v jq >/dev/null 2>&1 || return 0
+    while [ -z "$tab" ] && [ "$tries" -lt 30 ] && [ ! -f "$SENTINEL" ]; do
+        tab=$(herdr-app ls 2>/dev/null | jq -r --arg t "$addr" \
+            '[.spaces[]?.tabs[]? | select(any(.terminals[]?; .terminal == $t)) | .id][0] // empty' 2>/dev/null) || tab=""
+        if [ -z "$tab" ]; then
+            sleep 0.1
+            tries=$((tries + 1))
+        fi
+    done
+    [ -n "$tab" ] || return 0
+    herdr-app "do" tab.rename --id "$tab" --name "$OVERLAY_TITLE" >/dev/null 2>&1 || true
+    herdr-app "do" agent.focus --terminal "$addr" >/dev/null 2>&1 || true
+}
+
+# Herdr App: a new tab in the caller's space, started through herdr-core (hc). Not the herdr branch
+# above: hc terminals do not set HERDR_ENV, and the herdr CLI does not drive them. Must precede kitty,
+# wezterm and cmux, whose variables a Herdr App started from one of them can pass on, and ghostty above
+# all - hc gives every terminal TERM_PROGRAM=ghostty, and the ghostty branch would drive a Ghostty app
+# the user is not looking at.
+#
+# --no-notify is not optional: without it hc types a note about the finished terminal into its parent's
+# input, which is the calling agent's own prompt. --rm drops the record once the program exits, and the
+# app closes the tab with it. --cwd is honoured because the argv is run directly, not through a login
+# shell, so the inner command needs no cd of its own.
+if [ -n "${HC_TERMINAL_ID:-}" ] && command -v hc >/dev/null 2>&1; then
+    # a terminal in no space is a hidden one - a worker started with `hc run` and no space label. A
+    # terminal opened there is hidden too, so nobody would watch the review; say so rather than falling
+    # through to a backend that cannot be right either.
+    HC_SPACE=$(hc_caller_space)
+    if [ -z "$HC_SPACE" ]; then
+        echo "error: hc terminal $HC_TERMINAL_ID is not shown in a Herdr App space, so a review tab would be hidden" >&2
+        echo "hint: run revmux directly with --no-tui for headless mode" >&2
+        exit "$RC_LAUNCH_FAIL"
+    fi
+
+    new_sentinel
+    new_launch_script "$(write_rc_cmd "$SENTINEL")"
+
+    HC_NEW=$(hc run --bg --json --no-notify --rm --cwd "$CWD" --label "herdr.space=$HC_SPACE" \
+        -- sh "$LAUNCH_SCRIPT" 2>&1) || {
+        echo "error: hc run failed: $HC_NEW" >&2
+        exit "$RC_LAUNCH_FAIL"
+    }
+    HC_ADDR=""
+    if command -v jq >/dev/null 2>&1; then
+        HC_ADDR=$(printf '%s' "$HC_NEW" | jq -r '.address // empty' 2>/dev/null) || HC_ADDR=""
+    fi
+    if [ -z "$HC_ADDR" ]; then
+        HC_ADDR=$(printf '%s' "$HC_NEW" | grep -o '"address":"[^"]*"' | head -1 | cut -d'"' -f4) || HC_ADDR=""
+    fi
+
+    # the address only names the tab and tidies up after a failure. The wait itself is bounded on the
+    # pid the inner shell publishes, so a review that started is still collected without it.
+    if [ -n "$HC_ADDR" ]; then
+        hc_show_tab "$HC_ADDR"
+    fi
+
+    if ! await_sentinel "$SENTINEL"; then
+        if [ -n "$HC_ADDR" ]; then
+            hc kill "$HC_ADDR" >/dev/null 2>&1 || true
+        fi
+        print_report_and_exit "$RC_LAUNCH_FAIL"
+    fi
+    rc=$(read_rc "$SENTINEL")
+    print_report_and_exit "${rc:-$RC_LAUNCH_FAIL}"
+fi
+
 # kitty: overlay window with a sentinel file for blocking
 KITTY_SOCK="${KITTY_LISTEN_ON:-}"
 if [ -n "$KITTY_SOCK" ] && command -v kitty >/dev/null 2>&1; then
@@ -639,8 +731,10 @@ if is_cmux_session; then
     print_report_and_exit "${rc:-$RC_LAUNCH_FAIL}"
 fi
 
-# ghostty: split pane via AppleScript (macOS, Ghostty 1.3.0+)
-if [ "${TERM_PROGRAM:-}" = "ghostty" ] && command -v osascript >/dev/null 2>&1; then
+# ghostty: split pane via AppleScript (macOS, Ghostty 1.3.0+). Never from an hc terminal, which reports
+# TERM_PROGRAM=ghostty while it runs in Herdr App: reached here, the hc branch above could not run for
+# want of the hc CLI, and the Ghostty app is not where the caller is.
+if [ "${TERM_PROGRAM:-}" = "ghostty" ] && [ -z "${HC_TERMINAL_ID:-}" ] && command -v osascript >/dev/null 2>&1; then
     new_sentinel
     new_launch_script "$(write_rc_cmd "$SENTINEL")"
 
@@ -788,6 +882,6 @@ if [ "${INSIDE_EMACS:-}" = "vterm" ] && command -v emacsclient >/dev/null 2>&1; 
     print_report_and_exit "${rc:-$RC_LAUNCH_FAIL}"
 fi
 
-echo "error: no overlay terminal available (requires agterm, tmux, zellij, herdr, kitty, wezterm, cmux, ghostty, iTerm2, or emacs vterm)" >&2
+echo "error: no overlay terminal available (requires agterm, tmux, zellij, herdr, Herdr App (hc), kitty, wezterm, cmux, ghostty, iTerm2, or emacs vterm)" >&2
 echo "hint: run revmux directly with --no-tui for headless mode" >&2
 exit "$RC_LAUNCH_FAIL"

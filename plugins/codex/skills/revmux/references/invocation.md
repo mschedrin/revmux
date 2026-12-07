@@ -105,15 +105,20 @@ is visible while it runs.
 | tmux popup | `$TMUX` | `display-popup -E` at 90% |
 | zellij | `$ZELLIJ` | floating pane at 90% |
 | herdr | `$HERDR_ENV=1` | new fullscreen tab in the caller's workspace |
+| Herdr App (hc) | `$HC_TERMINAL_ID` + `hc` | new tab in the caller's space; named `rm: <dir> [<task>]` and focused when `herdr-app` and `jq` are present |
 | kitty | `$KITTY_LISTEN_ON` | overlay window |
 | wezterm / kaku | `$WEZTERM_PANE` | bottom split at 90% |
 | cmux | `$CMUX_SURFACE_ID` and friends | downward split |
-| ghostty | `$TERM_PROGRAM=ghostty` | zoomed split via AppleScript |
+| ghostty | `$TERM_PROGRAM=ghostty`, no `$HC_TERMINAL_ID` | zoomed split via AppleScript |
 | iTerm2 | `$ITERM_SESSION_ID` | split, direction chosen from pane geometry |
 | Emacs vterm | `$INSIDE_EMACS=vterm` | new vterm buffer in its own frame |
 
 Order matters where environments overlap: herdr is checked before kitty because herdr-in-kitty sets
 `KITTY_LISTEN_ON`, and cmux before ghostty because cmux can expose Ghostty's environment variables.
+Herdr App is checked before kitty, wezterm, cmux and ghostty, because every hc terminal sets
+`TERM_PROGRAM=ghostty`; the ghostty backend never runs when `$HC_TERMINAL_ID` is set.
+An hc terminal that is shown in no app space (a hidden worker) gets launcher exit `3` with a
+headless hint, because a tab opened from it would be hidden too.
 
 When Codex drops AGTERM variables or runs from a temporary worktree, the launcher queries the live
 tree and compares absolute Git common directories. It adopts the session and active pane only when
